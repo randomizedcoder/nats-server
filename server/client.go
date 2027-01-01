@@ -333,6 +333,10 @@ type client struct {
 	// if we want to report a different error, we can now set this field
 	// and `authViolation()` will use that one.
 	authErr error
+
+	// While reauthenticating, collect the next deadline without disturbing
+	// the current login's timer. Protected by mu.
+	reloadDeadline *time.Time
 }
 
 type rrTracking struct {
@@ -6415,6 +6419,7 @@ func (c *client) setAuthTimer(d time.Duration) {
 
 // Lock should be held
 func (c *client) clearAuthTimer() bool {
+	c.reloadDeadline = nil
 	c.expires = time.Time{}
 	if c.atmr == nil {
 		return true
@@ -6471,13 +6476,25 @@ func (c *client) setExpirationTimer(expires time.Time) {
 // A login can have several deadlines (user JWT, auth callout, TLS).
 // Keep the earliest one. The client lock must be held.
 func (c *client) setExpirationTimerUnlocked(expires time.Time) {
+	if next := c.reloadDeadline; next != nil {
+		if next.IsZero() || expires.Before(*next) {
+			*next = expires
+		}
+		return
+	}
 	// A timer without an expiration is the initial CONNECT timeout.
 	// A reload can authenticate this client before CONNECT clears it.
 	if c.atmr != nil && (c.expires.IsZero() || !expires.Before(c.expires)) {
 		return
 	}
+	c.replaceExpirationTimerLocked(expires)
+}
+
+// Replace the current deadline, or remove it if expires is zero.
+// The client lock must be held.
+func (c *client) replaceExpirationTimerLocked(expires time.Time) {
 	// A timer that already fired is about to close the connection.
-	if c.isClosed() || !c.clearAuthTimer() {
+	if c.isClosed() || !c.clearAuthTimer() || expires.IsZero() {
 		return
 	}
 	c.atmr = time.AfterFunc(time.Until(expires), c.authExpired)
