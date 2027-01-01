@@ -3211,14 +3211,19 @@ func testCertExpirationTLSConfigs(t testing.TB, auth tls.ClientAuthType, notAfte
 type deadlinesAuth struct {
 	deadlines []time.Time
 	calls     atomic.Int32
+	onReload  func(*client) bool
 }
 
 func (a *deadlinesAuth) Check(c ClientAuthentication) bool {
 	user := &User{}
-	if n := int(a.calls.Add(1)); n <= len(a.deadlines) {
+	n := int(a.calls.Add(1))
+	if n <= len(a.deadlines) {
 		user.ConnectionDeadline = a.deadlines[n-1]
 	}
 	c.RegisterUser(user)
+	if n == 2 && a.onReload != nil {
+		return a.onReload(c.(*client))
+	}
 	return true
 }
 
@@ -3257,6 +3262,7 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 		jwtExpires  time.Time
 		protos      []string
 		reauth      bool
+		reject      bool
 		expected    time.Time
 	}{
 		{description: "connect", notAfter: hour, protos: []string{connect}, expected: hour},
@@ -3275,6 +3281,12 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 		{description: "deadline later than certificate", notAfter: hour, deadlines: []time.Time{later}, protos: []string{connect}, expected: hour},
 		{description: "second connect drops sooner deadline", notAfter: hour, deadlines: []time.Time{sooner}, protos: []string{connect, connect}, expected: hour},
 		{description: "second connect adds sooner deadline", notAfter: hour, deadlines: []time.Time{later, sooner}, protos: []string{connect, connect}, expected: sooner},
+		{description: "reload with later deadline", notAfter: hour, deadlines: []time.Time{sooner, later}, protos: []string{connect}, reauth: true, expected: hour},
+		{description: "reload shortens deadline", noTLS: true, deadlines: []time.Time{later, sooner}, protos: []string{connect}, reauth: true, expected: sooner},
+		{description: "reload extends deadline", noTLS: true, deadlines: []time.Time{sooner, later}, protos: []string{connect}, reauth: true, expected: later},
+		{description: "rejected reload keeps original deadline", noTLS: true, deadlines: []time.Time{later, sooner}, protos: []string{connect}, reauth: true, reject: true, expected: later},
+		{description: "reload removes earlier deadline", notAfter: hour, deadlines: []time.Time{sooner}, protos: []string{connect}, reauth: true, expected: hour},
+		{description: "reload removes only deadline", noTLS: true, deadlines: []time.Time{sooner}, protos: []string{connect}, reauth: true, expected: time.Time{}},
 		{description: "issuer expires sooner than certificate", notAfter: hour, issuers: []time.Time{sooner}, protos: []string{connect}, expected: sooner},
 		{description: "issuer expires later than certificate", notAfter: hour, issuers: []time.Time{later}, protos: []string{connect}, expected: hour},
 		{description: "second issuer certificate expires later", notAfter: hour, issuers: []time.Time{soonest, sooner}, protos: []string{connect}, expected: sooner},
@@ -3285,6 +3297,9 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 		{description: "jwt expires same as certificate", notAfter: hour, jwt: true, jwtExpires: hour, expected: hour},
 		{description: "jwt expires later than certificate", notAfter: hour, jwt: true, jwtExpires: later, expected: hour},
 		{description: "jwt without expiration", notAfter: hour, jwt: true, expected: hour},
+		{description: "reload with jwt expiring sooner than certificate", notAfter: hour, jwt: true, jwtExpires: sooner, reauth: true, expected: sooner},
+		{description: "reload with jwt expiring later than certificate", notAfter: hour, jwt: true, jwtExpires: later, reauth: true, expected: hour},
+		{description: "reload with jwt only", noTLS: true, jwt: true, jwtExpires: sooner, reauth: true, expected: sooner},
 		{description: "certificate without expiration", notAfter: never, protos: []string{connect}, expected: never},
 		{description: "optional certificate not provided", clientAuth: tls.VerifyClientCertIfGiven, notAfter: hour, noCert: true, protos: []string{connect}},
 		{description: "expired certificate not verified", clientAuth: tls.RequestClientCert, notAfter: expired, protos: []string{connect}},
@@ -3315,7 +3330,15 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 				require_NoError(t, err)
 				o.TrustedKeys, o.AccountResolver = []string{pub}, &MemAccResolver{}
 			default:
-				o.CustomClientAuthentication = &deadlinesAuth{deadlines: test.deadlines}
+				auth := &deadlinesAuth{deadlines: test.deadlines}
+				if test.reauth && len(test.deadlines) > 0 {
+					// The original timer stays active until Check returns.
+					auth.onReload = func(c *client) bool {
+						checkClientExpiration(t, c, test.deadlines[0])
+						return !test.reject
+					}
+				}
+				o.CustomClientAuthentication = auth
 			}
 			s := RunServer(o)
 			defer s.Shutdown()
@@ -3362,7 +3385,10 @@ func TestTLSClientCertExpirationTimer(t *testing.T) {
 			s.mu.RUnlock()
 			require_Len(t, len(clients), 1)
 			c := clients[0]
-			if test.reauth {
+			if test.reject {
+				// Check the timer before reloadAuthorization closes the rejected client.
+				require_False(t, s.isClientAuthorizedWithReload(c, true))
+			} else if test.reauth {
 				s.reloadAuthorization(false)
 				if auth, ok := o.CustomClientAuthentication.(*deadlinesAuth); ok {
 					require_Equal(t, auth.calls.Load(), int32(2))

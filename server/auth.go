@@ -442,21 +442,40 @@ func (s *Server) isClientAuthorized(c *client) bool {
 func (s *Server) isClientAuthorizedWithReload(c *client, isReload bool) bool {
 	opts := s.getOpts()
 
+	if isReload && c.kind == CLIENT {
+		c.mu.Lock()
+		if !c.expires.IsZero() {
+			c.reloadDeadline = new(time.Time)
+		}
+		c.mu.Unlock()
+	}
+
 	// Check custom auth first, then jwts, then nkeys, then
 	// multiple users with TLS map if enabled, then token,
 	// then single user/pass.
-	if opts.CustomClientAuthentication != nil && !opts.CustomClientAuthentication.Check(c) {
-		return false
+	var authorized bool
+	if auth := opts.CustomClientAuthentication; auth != nil {
+		authorized = auth.Check(c)
+	} else {
+		authorized = s.processClientOrLeafAuthentication(c, opts, isReload)
 	}
 
-	if opts.CustomClientAuthentication == nil && !s.processClientOrLeafAuthentication(c, opts, isReload) {
-		return false
-	}
-
-	if c.kind == CLIENT {
+	if c.kind == CLIENT && (authorized || isReload) {
 		c.mu.Lock()
-		c.setCertExpirationTimerLocked()
+		if authorized {
+			c.setCertExpirationTimerLocked()
+		}
+		if next := c.reloadDeadline; isReload && next != nil {
+			c.reloadDeadline = nil
+			if authorized && !next.Equal(c.expires) {
+				c.replaceExpirationTimerLocked(*next)
+			}
+		}
 		c.mu.Unlock()
+	}
+
+	if !authorized {
+		return false
 	}
 
 	if c.kind == CLIENT || c.kind == LEAF {
